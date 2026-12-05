@@ -33,3 +33,11 @@ def test_dashboard_stats(client):
     assert "total_documents" in data
     assert "completed_documents" in data
     assert "recent_documents" in data
+
+def test_unknown_api_route_returns_404(client):
+    response = client.get("/api/nonexistent-endpoint")
+    assert response.status_code == 404
+
+def test_root_serves_frontend_or_status(client):
+    response = client.get("/")
+    assert response.status_code == 200
