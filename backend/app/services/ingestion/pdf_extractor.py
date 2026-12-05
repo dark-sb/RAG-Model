@@ -20,7 +20,7 @@ def clean_cell_text(text: str) -> str:
     s = re.sub(r'\s{2,}', ' ', s)
     return s.strip()
 
-def extract_table_grid(page: fitz.Page, table: fitz.Table) -> List[List[str]]:
+def extract_table_grid(page: fitz.Page, table: Any) -> List[List[str]]:
     """Extract table cells using word-level clipping to guarantee natural spacing between words."""
     grid = []
     for row in table.rows:
