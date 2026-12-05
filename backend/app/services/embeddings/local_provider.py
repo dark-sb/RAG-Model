@@ -1,7 +1,32 @@
 import math
-import re
+import unicodedata
 from typing import List
 from app.services.embeddings.base import BaseEmbeddingProvider
+
+
+def extract_unicode_words(text: str, allow_hyphen: bool = False) -> List[str]:
+    """
+    Tokenize text into NFC-normalized Unicode words while preserving combining marks
+    (such as Devanagari matras, halant, and anusvara) alongside base letters.
+    """
+    if not text:
+        return []
+
+    normalized = unicodedata.normalize("NFC", text.lower())
+    cleaned = "".join(
+        ch if (
+            ch.isalnum()
+            or ch == "_"
+            or (allow_hyphen and ch == "-")
+            or unicodedata.category(ch) in ("Mn", "Mc")
+        )
+        else " "
+        for ch in normalized
+    )
+    if allow_hyphen:
+        return [tok.strip("-") for tok in cleaned.split() if tok.strip("-")]
+    return cleaned.split()
+
 
 class LocalSemanticEmbeddingProvider(BaseEmbeddingProvider):
     """
@@ -18,9 +43,7 @@ class LocalSemanticEmbeddingProvider(BaseEmbeddingProvider):
         return self._dim
 
     def _tokenize(self, text: str) -> List[str]:
-        # Lowercase, clean punctuation
-        cleaned = re.sub(r'[^\w\s]', ' ', text.lower())
-        tokens = cleaned.split()
+        tokens = extract_unicode_words(text, allow_hyphen=False)
         features = []
         for t in tokens:
             features.append(t)

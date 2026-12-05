@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     CHUNK_SIZE: int = 500
     CHUNK_OVERLAP: int = 100
     TOP_K_RETRIEVAL: int = 5
+
+    # OCR & Multimodal Vision Settings
+    OCR_ENABLED: bool = True
+    OCR_LANGUAGES: str = "mar+hin+eng"
+    TESSERACT_CMD: str = ""
     
     # Provider configurations (pluggable)
     # Providers: "local_extractive", "gemini", "openai"

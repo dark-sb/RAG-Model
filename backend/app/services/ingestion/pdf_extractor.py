@@ -3,7 +3,9 @@ import re
 from pathlib import Path
 from typing import List, Dict, Any, Tuple
 import fitz  # PyMuPDF
+from PIL import Image
 from app.core.config import settings
+from app.services.ingestion.ocr_service import extract_text_with_tesseract
 
 def clean_cell_text(text: str) -> str:
     """Clean whitespace, split merged camelCase words, and normalize special symbols."""
@@ -154,6 +156,15 @@ def extract_pdf_content(file_path: Path, document_id: str) -> Tuple[List[Dict[st
         full_page_text = "\n\n".join(page_content_parts) if page_content_parts else raw_text
 
         is_scanned = (len(raw_text) < 40 and has_images)
+        if is_scanned and settings.OCR_ENABLED:
+            # Render at 200 DPI in memory for higher-accuracy OCR on scanned PDF pages
+            ocr_pix = page.get_pixmap(dpi=200)
+            ocr_mode = "RGB" if ocr_pix.alpha == 0 else "RGBA"
+            ocr_pil = Image.frombytes(ocr_mode, [ocr_pix.width, ocr_pix.height], ocr_pix.samples)
+            ocr_text, _ = extract_text_with_tesseract(ocr_pil)
+            if ocr_text and len(ocr_text) > len(raw_text):
+                narrative_blocks.append(ocr_text)
+                full_page_text = f"{full_page_text}\n\n{ocr_text}".strip() if full_page_text else ocr_text
 
         page_dict = {
             "id": f"{document_id}_p{page_num}",

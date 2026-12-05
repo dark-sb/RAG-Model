@@ -18,10 +18,12 @@ def chunk_narrative(
     is_evaluation: bool = False,
     chunk_size: int = 500,
     overlap: int = 100,
-    start_chunk_idx: int = 0
+    start_chunk_idx: int = 0,
+    content_type: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """
     Split narrative paragraphs into overlapping semantic chunks with sentence boundary preservation.
+    Supports Latin punctuation (.!?) as well as Devanagari danda (।, ॥) and long unpunctuated OCR blocks.
     Prepends section context when available.
     """
     if not paragraphs:
@@ -31,9 +33,33 @@ def chunk_narrative(
     if not full_text:
         return []
 
-    # Sentence boundary splitting
-    sentence_delimiters = r'(?<=[.!?])\s+'
-    sentences = [s.strip() for s in re.split(sentence_delimiters, full_text) if s.strip()]
+    # Sentence boundary splitting (Latin + Devanagari danda/double-danda)
+    sentence_delimiters = r'(?<=[.!?।॥])\s+'
+    raw_sentences = [s.strip() for s in re.split(sentence_delimiters, full_text) if s.strip()]
+    sentences: List[str] = []
+    for seg in raw_sentences:
+        if len(seg) <= chunk_size:
+            sentences.append(seg)
+            continue
+        # Fallback split on line breaks, then fixed word-safe spans for unpunctuated OCR text
+        lines = [ln.strip() for ln in seg.splitlines() if ln.strip()]
+        for ln in lines if len(lines) > 1 else [seg]:
+            if len(ln) <= chunk_size:
+                sentences.append(ln)
+            else:
+                words = ln.split()
+                buf: List[str] = []
+                buf_len = 0
+                for w in words:
+                    if buf and buf_len + len(w) + 1 > chunk_size:
+                        sentences.append(" ".join(buf))
+                        buf = [w]
+                        buf_len = len(w)
+                    else:
+                        buf.append(w)
+                        buf_len += len(w) + (1 if buf_len else 0)
+                if buf:
+                    sentences.append(" ".join(buf))
     if not sentences:
         sentences = [full_text]
 
@@ -41,7 +67,7 @@ def chunk_narrative(
     current_sentences = []
     current_length = 0
     chunk_idx = start_chunk_idx
-    content_type = "evaluation_question" if is_evaluation else "text"
+    resolved_content_type = content_type or ("evaluation_question" if is_evaluation else "text")
 
     prefix = f"[{section_title} - Page {page_number}]\n" if section_title else f"[Page {page_number}]\n"
 
@@ -55,13 +81,13 @@ def chunk_narrative(
                 "document_id": document_id,
                 "page_number": page_number,
                 "chunk_index": chunk_idx,
-                "content_type": content_type,
+                "content_type": resolved_content_type,
                 "text_content": chunk_content,
                 "token_count": len(chunk_content.split()),
                 "metadata_json": {
                     "section_title": section_title,
                     "is_evaluation": is_evaluation,
-                    "content_type": content_type
+                    "content_type": resolved_content_type
                 }
             })
             chunk_idx += 1
@@ -89,13 +115,13 @@ def chunk_narrative(
             "document_id": document_id,
             "page_number": page_number,
             "chunk_index": chunk_idx,
-            "content_type": content_type,
+            "content_type": resolved_content_type,
             "text_content": chunk_content,
             "token_count": len(chunk_content.split()),
             "metadata_json": {
                 "section_title": section_title,
                 "is_evaluation": is_evaluation,
-                "content_type": content_type
+                "content_type": resolved_content_type
             }
         })
 
@@ -237,12 +263,13 @@ def chunk_text(
     content_type: str = "text",
     start_chunk_idx: int = 0
 ) -> List[Dict[str, Any]]:
-    """General text chunker fallback for raw text documents (DOCX, TXT)."""
+    """General text chunker fallback for raw text documents (DOCX, TXT, Image OCR)."""
     return chunk_narrative(
         paragraphs=[text],
         document_id=document_id,
         page_number=page_number,
         chunk_size=chunk_size,
         overlap=overlap,
-        start_chunk_idx=start_chunk_idx
+        start_chunk_idx=start_chunk_idx,
+        content_type=content_type,
     )

@@ -1,10 +1,13 @@
+import base64
 import time
 import re
 from typing import List, Dict, Any, Tuple
 import httpx
 from app.core.config import settings
+from app.services.embeddings.local_provider import extract_unicode_words
 from app.services.generation.prompt_templates import RAG_SYSTEM_PROMPT, format_context_block
 from app.services.generation.evidence_validator import validate_citations
+from app.services.retrieval.hybrid_retriever import STOPWORDS
 
 class AnswerGenerator:
     def generate_answer(
@@ -20,8 +23,12 @@ class AnswerGenerator:
         """
         start_time = time.time()
         
-        # Check if insufficient evidence retrieved
-        if not retrieved_sources or max((s.get("relevance_score", 0) for s in retrieved_sources), default=0) < 0.15:
+        # Check if insufficient evidence retrieved (allow Vision LLM to inspect image sources directly)
+        has_vision_llm = bool(settings.GEMINI_API_KEY or settings.OPENAI_API_KEY)
+        has_image_source = any(s.get("content_type") == "image" for s in retrieved_sources)
+        max_score = max((s.get("relevance_score", 0) for s in retrieved_sources), default=0)
+
+        if not retrieved_sources or (max_score < 0.15 and not (has_vision_llm and has_image_source)):
             latency = (time.time() - start_time) * 1000
             answer = (
                 f"Based on the provided documents, there is insufficient evidence to answer: \"{question}\".\n\n"
@@ -44,9 +51,9 @@ class AnswerGenerator:
 
         # Decide generator path: Gemini, OpenAI, or Local Grounded Engine
         if settings.GEMINI_API_KEY:
-            answer = self._generate_gemini(question, context_str, conversation_history)
+            answer = self._generate_gemini(question, context_str, conversation_history, retrieved_sources, mode)
         elif settings.OPENAI_API_KEY:
-            answer = self._generate_openai(question, context_str, conversation_history)
+            answer = self._generate_openai(question, context_str, conversation_history, retrieved_sources, mode)
         else:
             answer = self._generate_local_extractive(question, retrieved_sources, mode)
 
@@ -55,7 +62,39 @@ class AnswerGenerator:
 
         return answer, citations, round(latency, 2), grounding_status
 
-    def _generate_gemini(self, question: str, context: str, history: List[Dict[str, str]] = None) -> str:
+    def _load_image_attachments(self, retrieved_sources: List[Dict[str, Any]], max_images: int = 2) -> List[Tuple[str, str]]:
+        """Load base64-encoded PNGs for retrieved image sources so Vision LLMs can inspect actual pixels."""
+        attachments: List[Tuple[str, str]] = []
+        seen_pages = set()
+        for src in retrieved_sources:
+            is_visual = (
+                src.get("content_type") == "image"
+                or "[Extracted Image Text" in src.get("excerpt", "")
+                or "No readable text was extracted" in src.get("excerpt", "")
+            )
+            if not is_visual:
+                continue
+            key = (src.get("document_id"), src.get("page_number"))
+            if key in seen_pages:
+                continue
+            img_path = settings.PAGES_DIR / f"{src.get('document_id')}_p{src.get('page_number')}.png"
+            if img_path.is_file():
+                b64 = base64.b64encode(img_path.read_bytes()).decode("ascii")
+                label = f"{src.get('document_name', 'Image')} (Page {src.get('page_number', 1)})"
+                attachments.append((label, b64))
+                seen_pages.add(key)
+                if len(attachments) >= max_images:
+                    break
+        return attachments
+
+    def _generate_gemini(
+        self,
+        question: str,
+        context: str,
+        history: List[Dict[str, str]] = None,
+        retrieved_sources: List[Dict[str, Any]] = None,
+        mode: str = "general",
+    ) -> str:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{settings.GEMINI_MODEL}:generateContent?key={settings.GEMINI_API_KEY}"
         
         contents = []
@@ -69,7 +108,11 @@ class AnswerGenerator:
             f"USER QUESTION: {question}\n\n"
             f"DIRECT GROUNDED ANSWER:"
         )
-        contents.append({"role": "user", "parts": [{"text": user_prompt}]})
+        parts: List[Dict[str, Any]] = [{"text": user_prompt}]
+        for label, b64 in self._load_image_attachments(retrieved_sources or []):
+            parts.append({"text": f"[Attached Visual Page: {label}]"})
+            parts.append({"inline_data": {"mime_type": "image/png", "data": b64}})
+        contents.append({"role": "user", "parts": parts})
 
         try:
             with httpx.Client(timeout=45.0) as client:
@@ -81,19 +124,36 @@ class AnswerGenerator:
                         return candidates[0]["content"]["parts"][0].get("text", "")
         except Exception:
             pass
-        return self._generate_local_extractive(question, [], "general")
+        return self._generate_local_extractive(question, retrieved_sources or [], mode)
 
-    def _generate_openai(self, question: str, context: str, history: List[Dict[str, str]] = None) -> str:
+    def _generate_openai(
+        self,
+        question: str,
+        context: str,
+        history: List[Dict[str, str]] = None,
+        retrieved_sources: List[Dict[str, Any]] = None,
+        mode: str = "general",
+    ) -> str:
         url = "https://api.openai.com/v1/chat/completions"
         headers = {"Authorization": f"Bearer {settings.OPENAI_API_KEY}", "Content-Type": "application/json"}
         
-        messages = [{"role": "system", "content": RAG_SYSTEM_PROMPT}]
+        messages: List[Dict[str, Any]] = [{"role": "system", "content": RAG_SYSTEM_PROMPT}]
         if history:
             for h in history[-4:]:
                 messages.append({"role": h["role"], "content": h["content"]})
 
-        user_content = f"RETRIEVED DOCUMENT CONTEXT:\n{context}\n\nQUESTION: {question}"
-        messages.append({"role": "user", "content": user_content})
+        user_text = f"RETRIEVED DOCUMENT CONTEXT:\n{context}\n\nQUESTION: {question}"
+        attachments = self._load_image_attachments(retrieved_sources or [])
+        if attachments:
+            content_blocks: List[Dict[str, Any]] = [{"type": "text", "text": user_text}]
+            for _, b64 in attachments:
+                content_blocks.append({
+                    "type": "image_url",
+                    "image_url": {"url": f"data:image/png;base64,{b64}"},
+                })
+            messages.append({"role": "user", "content": content_blocks})
+        else:
+            messages.append({"role": "user", "content": user_text})
 
         try:
             with httpx.Client(timeout=45.0) as client:
@@ -103,7 +163,7 @@ class AnswerGenerator:
                     return data["choices"][0]["message"]["content"]
         except Exception:
             pass
-        return self._generate_local_extractive(question, [], "general")
+        return self._generate_local_extractive(question, retrieved_sources or [], mode)
 
     def _generate_local_extractive(self, question: str, sources: List[Dict[str, Any]], mode: str) -> str:
         """
@@ -287,23 +347,52 @@ class AnswerGenerator:
                         )
 
         # -------------------------------------------------------------
-        # 3. General Prose Extractive Synthesis
+        # 3. General Prose / Multilingual OCR Extractive Synthesis
         # -------------------------------------------------------------
-        # Filter out questionnaire headers or numbered questions to avoid dumping evaluation test items
-        top_lines = [line.strip() for line in top_src["excerpt"].splitlines() if line.strip()]
-        prose_lines = []
-        for line in top_lines:
-            if re.match(r'^\d+\s+(What|Which|When|Where|How|Explain|List)\b', line, re.IGNORECASE):
-                continue
-            if "evaluation test reference" in line.lower() or "questionnaire" in line.lower():
-                continue
-            if len(line) > 20:
-                prose_lines.append(line)
+        if "no readable text was extracted from this image" in top_src["excerpt"].lower():
+            return (
+                f"No readable text could be extracted from [{top_doc}, Page {top_src['page_number']}] "
+                f"to answer \"{question}\". Please ensure Tesseract OCR (`mar+hin+eng`) is installed "
+                f"or configure a Vision API key (`GEMINI_API_KEY` or `OPENAI_API_KEY`)."
+            )
 
-        candidate_body = " ".join(prose_lines[:4]) if prose_lines else top_src["excerpt"][:400]
+        q_terms = {
+            t for t in extract_unicode_words(question, allow_hyphen=True)
+            if len(t) >= 2 and t not in STOPWORDS
+        }
+
+        cleaned_lines = []
+        for line in top_src["excerpt"].splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if re.match(r'^\[(Page \d+|Extracted Image Text.*|Visual & Textual Analysis)\]$', stripped, re.IGNORECASE):
+                continue
+            if re.match(r'^\d+\s+(What|Which|When|Where|How|Explain|List)\b', stripped, re.IGNORECASE):
+                continue
+            if "evaluation test reference" in stripped.lower() or "questionnaire" in stripped.lower():
+                continue
+            cleaned_lines.append(stripped)
+
+        if q_terms and cleaned_lines:
+            scored_lines = []
+            for idx, ln in enumerate(cleaned_lines):
+                ln_tokens = set(extract_unicode_words(ln, allow_hyphen=True))
+                overlap = sum(1 for t in q_terms if t in ln_tokens or t in ln.lower())
+                if overlap > 0:
+                    scored_lines.append((overlap, -idx, ln))
+            if scored_lines:
+                scored_lines.sort(reverse=True)
+                selected_lines = [item[2] for item in scored_lines[:5]]
+            else:
+                selected_lines = [ln for ln in cleaned_lines if len(ln) > 3][:6]
+        else:
+            selected_lines = [ln for ln in cleaned_lines if len(ln) > 3][:6]
+
+        candidate_body = "\n".join(selected_lines) if selected_lines else top_src["excerpt"][:500]
 
         return (
-            f"According to [{top_doc}, Page {top_src['page_number']}], the relevant findings are:\n\n"
+            f"According to [{top_doc}, Page {top_src['page_number']}], the extracted content is:\n\n"
             f"{candidate_body}\n\n"
             f"---\n*Synthesized from authoritative document evidence in [{top_doc}, Page {top_src['page_number']}].*"
         )

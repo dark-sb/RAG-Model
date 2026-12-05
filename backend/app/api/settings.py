@@ -1,8 +1,8 @@
-import shutil
 import fitz
 from fastapi import APIRouter
 from app.core.config import settings
 from app.database.connection import get_db
+from app.services.ingestion.ocr_service import resolve_ocr_languages, resolve_tesseract_cmd
 from app.services.retrieval.vector_store import get_vector_store
 from app.schemas.settings import SystemStatusResponse
 
@@ -18,7 +18,8 @@ def health_check():
 
 @router.get("/settings/status", response_model=SystemStatusResponse)
 def get_system_status():
-    tesseract_found = shutil.which("tesseract") is not None
+    tesseract_found = resolve_tesseract_cmd() is not None
+    ocr_langs = resolve_ocr_languages() if tesseract_found else ""
     
     # Active providers
     llm_prov = "Local Grounded Synthesis Engine"
@@ -51,7 +52,7 @@ def get_system_status():
         status="healthy",
         version=settings.VERSION,
         ocr_available=tesseract_found,
-        ocr_engine="Tesseract OCR" if tesseract_found else "PyMuPDF Direct Text & Table Extraction",
+        ocr_engine=f"Tesseract OCR ({ocr_langs})" if tesseract_found else "PyMuPDF Direct Text & Table Extraction",
         pymupdf_available=True,
         chromadb_available=True,
         active_llm_provider=llm_prov,

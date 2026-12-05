@@ -1,63 +1,98 @@
-import shutil
 from pathlib import Path
-from typing import List, Dict, Any, Tuple
-from PIL import Image
+from typing import Any, Dict, List, Tuple
+from PIL import Image, ImageOps
 from app.core.config import settings
+from app.services.ingestion.ocr_service import (
+    extract_image_understanding_with_vision,
+    extract_text_with_tesseract,
+)
+
+
+def _clean_display_name(file_path: Path, document_id: str) -> str:
+    prefix = f"{document_id}_"
+    name = file_path.name
+    return name[len(prefix):] if name.startswith(prefix) else name
+
 
 def extract_image_content(file_path: Path, document_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Process standalone uploaded images (PNG, JPG, JPEG).
-    Saves the rendered preview to PAGES_DIR, extracts dimensions, and provides initial visual metadata.
+    Applies EXIF orientation, saves preview PNG to PAGES_DIR, extracts multilingual OCR text
+    (Marathi, Hindi, English), and optionally enriches with Vision LLM understanding.
     """
-    with Image.open(file_path) as img:
-        width, height = img.size
-        img_format = img.format or "PNG"
-        mode = img.mode
+    display_name = _clean_display_name(file_path, document_id)
 
-        # Convert to RGB if needed (e.g. RGBA or Palette)
-        if mode in ("RGBA", "P"):
-            rgb_img = img.convert("RGB")
-        else:
-            rgb_img = img.copy()
+    with Image.open(file_path) as raw_img:
+        img_format = raw_img.format or file_path.suffix.lstrip(".").upper() or "PNG"
+        oriented = ImageOps.exif_transpose(raw_img)
+        width, height = oriented.size
 
-        # Save standard preview in pages dir
+        # Convert to RGB if needed (e.g. RGBA, Palette, CMYK) for clean PNG preview
+        rgb_img = oriented.convert("RGB") if oriented.mode != "RGB" else oriented.copy()
+
         preview_filename = f"{document_id}_p1.png"
         preview_dest = settings.PAGES_DIR / preview_filename
         rgb_img.save(preview_dest, format="PNG")
 
-    # Generate descriptive text context for the visual document
-    visual_description = (
-        f"Visual Document / Image: {file_path.name}\n"
-        f"Resolution: {width}x{height} pixels, Format: {img_format}.\n"
-        f"This document represents a graphical, chart, diagram, or photo asset uploaded for multimodal intelligence analysis."
+        ocr_text, ocr_meta = extract_text_with_tesseract(oriented)
+
+    vision_text, vision_provider = extract_image_understanding_with_vision(
+        preview_dest,
+        ocr_text=ocr_text,
     )
+
+    content_sections = []
+    if vision_text:
+        content_sections.append(f"[Visual & Textual Analysis]\n{vision_text}")
+    if ocr_text:
+        lang_label = ocr_meta.get("ocr_languages") or settings.OCR_LANGUAGES
+        content_sections.append(f"[Extracted Image Text ({lang_label})]\n{ocr_text}")
+
+    if content_sections:
+        extracted_content = "\n\n".join(content_sections)
+    else:
+        ocr_status = ocr_meta.get("ocr_status", "unavailable")
+        extracted_content = (
+            f"Image: {display_name} ({width}x{height} {img_format}). "
+            f"No readable text was extracted from this image (OCR status: {ocr_status})."
+        )
 
     page_dict = {
         "id": f"{document_id}_p1",
         "document_id": document_id,
         "page_number": 1,
-        "text_content": visual_description,
+        "text_content": extracted_content,
         "image_path": preview_filename,
         "has_images": True,
         "has_tables": False,
-        "is_scanned": False,
+        "is_scanned": True,
         "metadata_json": {
             "width": width,
             "height": height,
             "format": img_format,
-            "content_type": "standalone_image"
-        }
+            "content_type": "standalone_image",
+            "ocr_used": bool(ocr_text),
+            "ocr_status": ocr_meta.get("ocr_status"),
+            "ocr_languages": ocr_meta.get("ocr_languages", ""),
+            "ocr_char_count": len(ocr_text),
+            "vision_used": bool(vision_text),
+            "vision_provider": vision_provider or "",
+        },
     }
 
     doc_metadata = {
-        "title": file_path.stem,
+        "title": Path(display_name).stem,
         "format": img_format,
         "page_count": 1,
         "width": width,
-        "height": height
+        "height": height,
+        "ocr_languages": ocr_meta.get("ocr_languages", ""),
+        "ocr_char_count": len(ocr_text),
+        "vision_provider": vision_provider or "",
     }
 
     return [page_dict], doc_metadata
+
 
 def extract_txt_content(file_path: Path, document_id: str) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -67,7 +102,7 @@ def extract_txt_content(file_path: Path, document_id: str) -> Tuple[List[Dict[st
         content = f.read()
 
     from app.services.ingestion.docx_extractor import _render_text_preview
-    
+
     # Split into chunks of ~2500 chars for pages
     lines = content.splitlines()
     pages_data = []

@@ -1,4 +1,5 @@
 import os
+import unicodedata
 import uuid
 import json
 from pathlib import Path
@@ -14,10 +15,13 @@ from app.services.retrieval.vector_store import get_vector_store
 
 def sanitize_filename(filename: str) -> str:
     """Sanitize file name to prevent directory traversal and invalid characters."""
-    clean = Path(filename).name
-    # Remove any suspicious shell characters
-    clean = "".join(c for c in clean if c.isalnum() or c in "._- ")
-    return clean or "document"
+    clean = unicodedata.normalize("NFC", Path(filename).name)
+    # Keep alphanumeric, safe punctuation, and Unicode combining marks (e.g., Devanagari matras)
+    clean = "".join(
+        c for c in clean
+        if c.isalnum() or c in "._- " or unicodedata.category(c) in ("Mn", "Mc")
+    )
+    return clean.strip() or "document"
 
 class DocumentIngestionService:
     def __init__(self):
@@ -153,13 +157,17 @@ class DocumentIngestionService:
                 for p in pages_data:
                     p_text = p["text_content"]
                     p_num = p["page_number"]
+                    chunk_type = (
+                        "table" if p.get("has_tables")
+                        else ("image" if extension in ("png", "jpg", "jpeg") else "text")
+                    )
                     p_chunks = chunk_text(
                         text=p_text,
                         document_id=document_id,
                         page_number=p_num,
                         chunk_size=settings.CHUNK_SIZE,
                         overlap=settings.CHUNK_OVERLAP,
-                        content_type="table" if p.get("has_tables") else "text",
+                        content_type=chunk_type,
                         start_chunk_idx=chunk_global_idx
                     )
                     chunk_global_idx += len(p_chunks)
